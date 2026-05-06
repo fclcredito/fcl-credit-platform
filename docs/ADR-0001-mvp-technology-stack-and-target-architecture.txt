@@ -1,0 +1,283 @@
+# ADR-0001: MVP Technology Stack and Target Architecture
+
+Status: Proposed
+Date: 2026-05-06
+Project: FCL Crédito — MVP QuickStart
+Related Jira Tasks: FCL-3, FCL-5
+
+## Context
+
+FCL Crédito is starting an MVP QuickStart engagement to define the technical foundation for an automated onboarding, compliance and credit workflow.
+
+The first MVP phase is intentionally limited in scope. The Phase 1 functional flow is:
+
+1. The user submits a CNPJ.
+2. The backend calls ProScore PJ Compliance.
+3. The system normalizes the ProScore response.
+4. A decision engine classifies the result as green, yellow or red.
+5. The system stores the evidence and audit trail.
+6. The system returns the decision or sends the case to manual review.
+
+Phase 1 does not include full biometric KYC, CPF collection for shareholders/administrators, credit analysis, AI-based rating, financial statement upload, or credit committee workflow. Those capabilities are part of later roadmap phases.
+
+Landing Zone implementation is owned by Lucas, coordinated with Léo. This ADR defines the application/MVP technology stack and target architecture assumptions that will consume the Landing Zone once available.
+
+## Decision
+
+We will use a serverless AWS-first architecture for Phase 1 of the MVP.
+
+The recommended technology stack is:
+
+- Frontend: React + TypeScript, preferably Next.js for a mobile-first web application.
+- Backend: TypeScript running on AWS Lambda.
+- API Layer: Amazon API Gateway HTTP API.
+- Data Store: Amazon DynamoDB for operational state, analysis status, idempotency and decision records.
+- Evidence Storage: Amazon S3 with AWS KMS encryption for ProScore request/response evidence, normalized findings and generated artifacts.
+- Secrets: AWS Secrets Manager for ProScore credentials and other third-party API secrets.
+- Observability: Amazon CloudWatch Logs, Metrics and Alarms; AWS X-Ray may be added if tracing becomes necessary.
+- Async/Error Handling: Amazon SQS dead-letter queues for failed ProScore calls or processing failures.
+- Infrastructure as Code: Terraform.
+- CI/CD: GitHub Actions with AWS OIDC federation.
+- Security/Governance Foundation: AWS Landing Zone, AWS Organizations, IAM Identity Center, centralized logs, CloudTrail, AWS Config, GuardDuty and Security Hub, provided by the Landing Zone workstream.
+
+The main ProScore integration for Phase 1 is:
+
+- Provider: ProScore
+- API Environment: homologation/sandbox during development
+- Authentication: OAuth token
+- Token lifetime: 24 hours
+- API endpoint pattern: single consultation endpoint, with consultation type selected in the request body
+- Phase 1 consultation: CONSULTA PJ - COMPLIANCE
+- Consultation code: 268506
+- Required input: tcpfcnpj
+
+The MVP will not hardcode ProScore-specific raw responses into business logic. The backend must normalize ProScore records into internal findings and then apply the decision matrix.
+
+## Target Architecture
+
+### Logical Flow
+
+CNPJ Submission
+→ API Gateway
+→ Lambda Application Service
+→ ProScore Client
+→ ProScore PJ Compliance API
+→ Response Normalizer
+→ Decision Engine
+→ Evidence Store
+→ Result: Green, Yellow or Red
+
+### Decision Routing
+
+- Green: no blocking compliance findings; proceed to next phase or approved pre-analysis state.
+- Yellow: non-blocking or ambiguous compliance findings; route to manual review.
+- Red: blocking compliance findings; stop the flow and mark as rejected/blocked.
+- Technical error, timeout or unavailable external source: retry according to policy; if still unresolved, mark as pending/manual review rather than silently approving.
+
+The final detailed mapping of ProScore findings to green/yellow/red must be validated with FCL stakeholders.
+
+### Evidence and Audit Requirements
+
+For each analysis, the system must store:
+
+- submitted CNPJ;
+- request timestamp;
+- ProScore consultation code;
+- raw ProScore response or immutable reference to it;
+- normalized findings;
+- generated decision;
+- decision reason;
+- decision version or rule-set version;
+- manual reviewer identity, when applicable;
+- manual review justification, when applicable;
+- final status and timestamp.
+
+Sensitive data must not be unnecessarily duplicated in logs. Logs should use correlation IDs and references to encrypted evidence objects.
+
+## AWS Services
+
+The following AWS services are recommended for Phase 1:
+
+- Amazon CloudFront
+- Amazon S3
+- Amazon API Gateway HTTP API
+- AWS Lambda
+- Amazon DynamoDB
+- AWS Secrets Manager
+- AWS KMS
+- Amazon CloudWatch
+- Amazon SQS
+- AWS IAM Identity Center
+- AWS CloudTrail
+- AWS Config
+- Amazon GuardDuty
+- AWS Security Hub
+- AWS WAF, if public endpoints require additional protection
+
+Amazon Cognito may be introduced for internal administrative access if the MVP includes a back-office interface. For a simple applicant-facing CNPJ submission flow, signed links or controlled public endpoints may be sufficient, depending on the product decision.
+
+## Security Requirements
+
+The MVP must follow these security principles:
+
+- least-privilege IAM permissions;
+- no long-lived AWS credentials in GitHub;
+- GitHub Actions must use OIDC to assume AWS roles;
+- ProScore credentials must be stored in AWS Secrets Manager;
+- all S3 evidence buckets must be private and encrypted with KMS;
+- application logs must avoid unnecessary sensitive data;
+- CloudTrail and centralized logging must be enabled through the Landing Zone;
+- manual review actions must be auditable;
+- access to evidence must be restricted by role;
+- environments must be separated at least into dev, hmg and prod, subject to Landing Zone design.
+
+## LGPD and Compliance Considerations
+
+Although Phase 1 only requires CNPJ as direct input, ProScore responses may include company-related and potentially associated person information depending on the selected consultation and returned records.
+
+The architecture must therefore support:
+
+- auditability of automated and manual decisions;
+- controlled access to evidence;
+- encryption at rest and in transit;
+- retention policies for evidence and logs;
+- rule versioning for decision traceability;
+- clear separation between automated decision, manual review and final business decision.
+
+## TCO Assumptions
+
+The Phase 1 AWS architecture is expected to have low baseline cost because it uses serverless and managed services.
+
+Primary cost drivers:
+
+- API Gateway requests;
+- Lambda invocations and duration;
+- DynamoDB reads/writes and storage;
+- S3 evidence storage;
+- CloudWatch logs retention and metrics;
+- Secrets Manager monthly secret cost;
+- KMS requests;
+- WAF, if enabled;
+- NAT Gateway, only if introduced by Landing Zone or networking requirements.
+
+Important cost decision:
+
+- Prefer Lambda outside a VPC for ProScore internet calls unless fixed egress IP or private networking is required.
+- Avoid NAT Gateway for Phase 1 unless there is a hard requirement, because it can dominate monthly baseline cost.
+- ProScore consumption costs are external to AWS and must be estimated separately based on consultation volume.
+
+Initial volume assumptions:
+
+- current: approximately 100 analyses/month;
+- MVP target: 20-50 analyses/week initially;
+- future target: up to 300 analyses/week.
+
+## Alternatives Considered
+
+### Containers on ECS/EKS
+
+Rejected for Phase 1.
+
+Reason:
+The initial workload is small, event-driven and API-oriented. Containers would introduce higher operational overhead and baseline cost. ECS/EKS may be reconsidered if the platform evolves into long-running services, complex workloads or higher throughput needs.
+
+### Monolithic VM/Application Server
+
+Rejected.
+
+Reason:
+A VM-based architecture increases operational burden, patching responsibility and idle cost. It does not align with the expected MVP scale or AWS managed-service approach.
+
+### Python Backend
+
+Considered.
+
+Reason:
+Python is strong for AI/data processing and may be useful in future phases involving AI-based credit analysis. However, for Phase 1, TypeScript provides a consistent full-stack development model and simplifies hiring/maintenance for a web/API MVP.
+
+### Direct Raw ProScore Dependency in Business Logic
+
+Rejected.
+
+Reason:
+The system should normalize ProScore responses first, then apply FCL decision rules. This reduces vendor coupling and makes future provider changes easier.
+
+## Consequences
+
+Positive consequences:
+
+- low operational overhead;
+- low baseline AWS cost;
+- simple deployment model;
+- strong fit for MVP volume;
+- easier compliance and audit trail;
+- clear path to future AI/credit phases;
+- easier future extraction of ProScore integration into a dedicated service if required.
+
+Trade-offs:
+
+- serverless requires careful timeout/retry/error handling;
+- decision logic must be versioned to preserve auditability;
+- ProScore response mapping must be validated with stakeholders;
+- if fixed egress IP becomes mandatory, networking cost and complexity may increase;
+- future complex workflows may require orchestration with AWS Step Functions or event-driven services.
+
+## Dependencies
+
+- Landing Zone outputs from Lucas/Léo:
+  - account structure;
+  - environment naming;
+  - AWS region strategy;
+  - IAM Identity Center setup;
+  - Terraform state/backend pattern;
+  - GitHub OIDC roles;
+  - logging and audit account setup;
+  - KMS/secrets conventions;
+  - cost/billing alert conventions.
+
+- Stakeholder validation:
+  - green/yellow/red decision matrix;
+  - manual review ownership;
+  - minimum justification required for manual overrides;
+  - retention requirements for ProScore evidence;
+  - acceptable behavior for ProScore timeout or unavailable external sources.
+
+## Open Questions
+
+1. What exact ProScore records should automatically produce a red decision?
+2. What exact ProScore records should produce yellow/manual review?
+3. Should technical failures default to retry, manual review or temporary pending status?
+4. Who is the business owner of manual review decisions?
+5. What is the minimum evidence required for approving or rejecting a yellow case?
+6. What retention period should be applied to ProScore evidence in S3?
+7. Will the public MVP endpoint require WAF from day one?
+8. Will FCL require a fixed egress IP for ProScore or any other provider?
+9. Should the administrative review interface be included in the MVP or deferred?
+
+## Implementation Notes
+
+Recommended initial repositories or folders:
+
+- apps/web
+- apps/api
+- packages/shared
+- infra/terraform
+- docs/adr
+- docs/architecture
+
+Recommended first diagrams for the technical report:
+
+- logical architecture diagram;
+- physical AWS architecture diagram;
+- ProScore integration sequence diagram;
+- evidence and audit flow diagram;
+- roadmap diagram for future KYC, credit analysis and AI rating.
+
+## Related Tasks
+
+- FCL-3: Technology Stack Definition for the MVP, Target Architecture & TCO
+- FCL-5: Prepare Technical Report for MVP Development
+
+## Status Rationale
+
+This ADR is marked as Proposed because the technology stack is sufficiently defined to start the assessment and technical report, but the final decision matrix and Landing Zone implementation details still require stakeholder and infrastructure workstream confirmation.
